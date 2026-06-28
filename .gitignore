@@ -1,0 +1,17 @@
+# Secrets — NEVER commit these
+.env
+.env.local
+*.key
+*.pem
+credentials.json
+service-account*.json
+
+# Dependencies
+node_modules/
+
+# Logs / runtime
+*.log
+.DS_Store
+
+# n8n local data
+.n8n/

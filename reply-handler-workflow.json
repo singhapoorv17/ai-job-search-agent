@@ -1,0 +1,57 @@
+{
+  "name": "the candidate Reply Handler",
+  "nodes": [
+    {
+      "parameters": {
+        "mailbox": "INBOX",
+        "postProcessAction": "read",
+        "options": {
+          "customEmailConfig": "[\"UNSEEN\", [\"SUBJECT\", \"Your jobs\"]]"
+        }
+      },
+      "id": "imap-1",
+      "name": "On Reply (IMAP)",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [
+        260,
+        300
+      ],
+      "credentials": {
+        "imap": {
+          "id": "REPLACE_ME",
+          "name": "Gmail IMAP"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// Reply-handler — parses the candidate's email replies into the `decisions` table.\n// Triggered by the IMAP node (one item per new email). The scorer (engine-v2)\n// reads `decisions` and feeds them back into Gemini as learning signal.\n// Env: SUPABASE_URL, SUPABASE_SERVICE_KEY.  Code node mode: Run Once for All Items.\n// Reply grammar (she uses the # next to each job):\n//   \"applied #8, #12\"  ·  \"skip #5\"  ·  \"not a fit #3\"  ·  \"interested #7\"\n// ============================================================================\nconst SUPA = String($env.SUPABASE_URL || '').replace(/\\/rest\\/v1\\/?$/, '').replace(/\\/$/, '');\nconst SKEY = $env.SUPABASE_SERVICE_KEY;\n// only learn from her replies; set LEARN_FROM='' in compose to accept any sender (self-testing)\nconst FROM_OK = ($env.LEARN_FROM !== undefined ? $env.LEARN_FROM : 'redacted@example.com');\nconst H = { apikey: SKEY, Authorization: `Bearer ${SKEY}` };\nconst get  = async (url) => this.helpers.httpRequest({ method: 'GET',  url, headers: H, json: true });\nconst post = async (url, body) => this.helpers.httpRequest({ method: 'POST', url, body, headers: { ...H, Prefer: 'return=minimal', 'Content-Type': 'application/json' }, json: true });\n\nconst senderOf = (j) => {\n  const f = j.from;\n  if (!f) return '';\n  if (typeof f === 'string') return f;\n  if (f.value && f.value[0]) return f.value[0].address || '';\n  return f.text || f.address || '';\n};\nconst bodyOf = (j) => String(j.textPlain || j.text || j.body || j.textHtml || j.html || '');\nconst stripQuoted = (s) => {\n  const markers = [/\\r?\\n>/, /\\r?\\nOn .+wrote:/i, /\\r?\\nFrom:/i, /-----Original Message-----/i, /\\r?\\n_{5,}/, /This email was sent automatically/i];\n  let cut = s.length;\n  for (const re of markers) { const m = s.search(re); if (m >= 0 && m < cut) cut = m; }\n  return s.slice(0, cut);\n};\nconst parse = (text) => {\n  const out = []; let current = null;\n  const re = /(not a fit|not fit|interested|applied|apply|skipped|skip|nope|pass|like|love)|#?(\\d{1,7})/gi;\n  let m;\n  while ((m = re.exec(text)) !== null) {\n    if (m[1]) {\n      const k = m[1].toLowerCase();\n      if (/not a fit|not fit|nope|pass/.test(k)) current = 'not_a_fit';\n      else if (/skip/.test(k)) current = 'skipped';\n      else if (/appl/.test(k)) current = 'applied';\n      else if (/interested|like|love/.test(k)) current = 'interested';\n    } else if (m[2] && current) out.push({ job_id: Number(m[2]), action: current });\n  }\n  const seen = new Set();\n  return out.filter(d => { const k = d.job_id + d.action; return seen.has(k) ? false : seen.add(k); });\n};\n\nconst rows = [];\nfor (const item of $input.all()) {\n  const j = item.json || {};\n  if (FROM_OK && !senderOf(j).toLowerCase().includes(FROM_OK)) continue;\n  const text = stripQuoted(bodyOf(j));\n  parse(text).forEach(d => rows.push({ job_id: d.job_id, action: d.action, note: text.slice(0, 200) }));\n}\nif (!rows.length) return [{ json: { learned: 0, note: 'no actionable reply found' } }];\n\n// keep only #ids that actually exist (so one typo doesn't reject the whole batch)\nconst ids = [...new Set(rows.map(r => r.job_id))];\nlet valid = new Set();\ntry { const got = await get(`${SUPA}/rest/v1/jobs?select=id&id=in.(${ids.join(',')})`); valid = new Set((got || []).map(r => r.id)); } catch (e) {}\nconst validRows = rows.filter(r => valid.has(r.job_id));\nif (!validRows.length) return [{ json: { learned: 0, note: 'no matching job #ids', tried: ids } }];\n\ntry { await post(`${SUPA}/rest/v1/decisions`, validRows); }\ncatch (e) { return [{ json: { error: String(e.message || e).slice(0, 200), rows: validRows } }]; }\n\nreturn [{ json: { learned: validRows.length, decisions: validRows } }];\n"
+      },
+      "id": "code-1",
+      "name": "Parse → Decisions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        520,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "On Reply (IMAP)": {
+      "main": [
+        [
+          {
+            "node": "Parse → Decisions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
